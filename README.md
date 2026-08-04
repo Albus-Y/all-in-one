@@ -118,7 +118,8 @@ All available options are as follows:
 ```shell
 $ allin1 -h
 
-usage: allin1 [-h] [-o OUT_DIR] [-v] [--viz-dir VIZ_DIR] [-s] [--sonif-dir SONIF_DIR] [-a] [-e] [-m MODEL] [-d DEVICE] [-k]
+usage: allin1 [-h] [-o OUT_DIR] [-v] [--viz-dir VIZ_DIR] [-s] [--sonif-dir SONIF_DIR] [-a] [--activ-fps ACTIV_FPS]
+              [--event-sigma-ms EVENT_SIGMA_MS] [-e] [-m MODEL] [-d DEVICE] [-k]
               [--demix-dir DEMIX_DIR] [--spec-dir SPEC_DIR]
               paths [paths ...]
 
@@ -134,7 +135,11 @@ options:
   -s, --sonify          Save sonifications (default: False)
   --sonif-dir SONIF_DIR
                         Directory to save sonifications if -s is provided (default: ./sonif)
-  -a, --activ           Save frame-level raw activations from sigmoid and softmax (default: False)
+  -a, --activ           Save frame-level activations (default: False)
+  --activ-fps ACTIV_FPS
+                        Output FPS for activations. 100 preserves official raw activations; values below 100 use task-aware post-processing (default: 100)
+  --event-sigma-ms EVENT_SIGMA_MS
+                        Gaussian sigma in milliseconds for task-aware beat, downbeat, and segment events (default: half of one target frame)
   -e, --embed           Save frame-level embeddings (default: False)
   -m MODEL, --model MODEL
                         Name of the pretrained model to use (default: harmonix-all)
@@ -221,6 +226,12 @@ Whether to include activations in the analysis results or not.
   
 - `include_embeddings` : `bool` (optional)  
 Whether to include embeddings in the analysis results or not.
+
+- `activation_fps` : `int` (optional)
+Output frame rate for activations. The default `100` preserves the official raw activations. Values below `100` produce task-aware post-processed activations.
+
+- `event_sigma_ms` : `float` (optional)
+Gaussian standard deviation in milliseconds for task-aware beat, downbeat, and segment event channels. The default is half of one target frame.
   
 - `demix_dir` : `PathLike` (optional)  
 Path to the directory where the source-separated audio will be saved. Default is './demix'.
@@ -336,13 +347,15 @@ the `harmonix-all` model processed 10 songs (33 minutes) in 73 seconds.
 
 
 ## Advanced Usage for Research
-This package provides researchers with advanced options to extract **frame-level raw activations and embeddings** 
-without post-processing. These have a resolution of 100 FPS, equivalent to 0.01 seconds per frame.
+This package provides researchers with advanced options to extract **frame-level activations and embeddings**.
+The default activation output and all model internals remain at 100 FPS (0.01 seconds per frame). An optional
+task-aware post-processing stage can additionally produce lower-FPS activations for motion-aligned conditioning.
 
 ### CLI
 
 #### Activations
-The `--activ` option also saves frame-level raw activations from sigmoid and softmax:
+The `--activ` option without an FPS override preserves the official behavior and saves frame-level raw activations
+from sigmoid and softmax at 100 FPS:
 ```shell
 $ allin1 --activ your_audio_file.wav
 ```
@@ -368,6 +381,56 @@ Details of the activations are as follows:
 * `downbeat`: Raw activations from the **sigmoid** layer for **downbeat tracking** (shape: `[time_steps]`)
 * `segment`: Raw activations from the **sigmoid** layer for **segment boundary detection** (shape: `[time_steps]`)
 * `label`: Raw activations from the **softmax** layer for **segment labeling** (shape: `[label_class=10, time_steps]`)
+
+##### Task-aware lower-FPS activations
+
+Use `--activ-fps` with `--activ` to create an activation artifact aligned to a lower-FPS sequence. For example:
+
+```shell
+$ allin1 --activ --activ-fps 30 your_audio_file.wav
+```
+
+This keeps spectrogram extraction, neural-network inference, and beat/downbeat DBN post-processing at the official
+100 FPS. Only the exported artifact is converted:
+
+* `beat`: final DBN beat times rasterized as Gaussian event pulses;
+* `downbeat`: final DBN downbeat times rasterized as Gaussian event pulses;
+* `segment`: final internal segment boundaries rasterized as Gaussian event pulses;
+* `label`: ten-class softmax probabilities downsampled by exact interval-overlap averaging, then normalized;
+* `time`: explicit timestamps in seconds, where `time[j] = j / activation_fps`.
+
+The command above produces:
+
+```text
+./struct
+├── your_audio_file.json
+└── your_audio_file.activ.30fps.npz
+```
+
+```python
+>>> activ = np.load('./struct/your_audio_file.activ.30fps.npz')
+>>> activ.files
+['time', 'beat', 'downbeat', 'segment', 'label']
+>>> activ['beat'].shape == activ['time'].shape
+True
+>>> activ['label'].shape[1] == activ['time'].shape[0]
+True
+```
+
+The default Gaussian standard deviation is half of one target frame. Override it in milliseconds when needed:
+
+```shell
+$ allin1 --activ --activ-fps 30 --event-sigma-ms 16.667 your_audio_file.wav
+```
+
+The JSON result records the activation filename, FPS, source FPS, duration, event sigma, label names, and per-channel
+conversion methods in `activation_info`. `allin1.load_result()` uses this metadata automatically while remaining
+compatible with legacy JSON plus `.activ.npz` results.
+
+The two artifact types have intentionally different semantics:
+
+* `*.activ.npz` at 100 FPS contains raw model activations;
+* `*.activ.<fps>fps.npz` below 100 FPS contains task-aware post-processed activations.
 
 You can access the label names as follows:
 ```python
@@ -415,8 +478,11 @@ The Python API `allin1.analyze()` offers the same options as the CLI:
 ```python
 >>> allin1.analyze(
       paths='your_audio_file.wav',
+      out_dir='./struct',
       include_activations=True,
       include_embeddings=True,
+      activation_fps=30,
+      event_sigma_ms=16.667,
     )
 
 AnalysisResult(
@@ -430,7 +496,14 @@ AnalysisResult(
     'downbeat': array(...), 
     'segment': array(...), 
     'label': array(...)
-  }, 
+  },
+  activation_info={
+    'file': 'your_audio_file.activ.30fps.npz',
+    'fps': 30,
+    'source_fps': 100,
+    'activation_kind': 'task_aware_postprocessed',
+    ...
+  },
   embeddings=array(...),
 )
 ```

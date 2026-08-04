@@ -1,4 +1,5 @@
 import argparse
+import math
 import torch
 
 from pathlib import Path
@@ -20,7 +21,11 @@ def make_parser():
   parser.add_argument('--sonif-dir', type=str, default=cwd / 'sonif',
                       help='Directory to save sonifications if -s is provided (default: ./sonif)')
   parser.add_argument('-a', '--activ', action='store_true',
-                      help='Save frame-level raw activations from sigmoid and softmax (default: False)')
+                      help='Save frame-level activations (default: False)')
+  parser.add_argument('--activ-fps', type=int, default=100,
+                      help='Output FPS for activations. 100 preserves official raw activations; values below 100 use task-aware post-processing (default: 100)')
+  parser.add_argument('--event-sigma-ms', type=float, default=None,
+                      help='Gaussian sigma in milliseconds for task-aware beat, downbeat, and segment events (default: half of one target frame)')
   parser.add_argument('-e', '--embed', action='store_true',
                       help='Save frame-level embeddings (default: False)')
   parser.add_argument('-m', '--model', type=str, default='harmonix-all',
@@ -48,6 +53,18 @@ def main():
   if not args.paths:
     raise ValueError('At least one path must be specified.')
 
+  if args.activ_fps <= 0:
+    parser.error('--activ-fps must be positive')
+  if args.activ_fps > 100:
+    parser.error('--activ-fps currently cannot be greater than 100')
+  if args.activ_fps != 100 and not args.activ:
+    parser.error('--activ-fps requires --activ')
+  if args.event_sigma_ms is not None:
+    if not math.isfinite(args.event_sigma_ms) or args.event_sigma_ms <= 0:
+      parser.error('--event-sigma-ms must be finite and positive')
+    if not args.activ:
+      parser.error('--event-sigma-ms requires --activ')
+
   assert args.out_dir is not None, 'Output directory must be specified with --out-dir'
 
   analyze(
@@ -59,6 +76,8 @@ def main():
     device=args.device,
     include_activations=args.activ,
     include_embeddings=args.embed,
+    activation_fps=args.activ_fps,
+    event_sigma_ms=args.event_sigma_ms,
     demix_dir=args.demix_dir,
     spec_dir=args.spec_dir,
     keep_byproducts=args.keep_byproducts,

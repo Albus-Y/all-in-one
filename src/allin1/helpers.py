@@ -5,13 +5,15 @@ import torch
 from dataclasses import asdict
 from pathlib import Path
 from glob import glob
-from typing import List, Union
+from typing import List, Mapping, Optional, Union
 from .utils import mkpath, compact_json_number_array
 from .typings import AllInOneOutput, AnalysisResult, PathLike
+from .config import HARMONIX_LABELS
 from .postprocessing import (
   postprocess_metrical_structure,
   postprocess_functional_structure,
   estimate_tempo_from_beats,
+  resample_activations_task_aware,
 )
 
 
@@ -22,6 +24,8 @@ def run_inference(
   device: str,
   include_activations: bool,
   include_embeddings: bool,
+  activation_fps: int = 100,
+  event_sigma_seconds: Optional[float] = None,
 ) -> AnalysisResult:
   spec = np.load(spec_path)
   spec = torch.from_numpy(spec).unsqueeze(0).to(device)
@@ -40,8 +44,38 @@ def run_inference(
   )
 
   if include_activations:
-    activations = compute_activations(logits)
-    result.activations = activations
+    raw_activations = compute_activations(logits)
+
+    if activation_fps == model.cfg.fps:
+      result.activations = raw_activations
+      source_frames = raw_activations['beat'].shape[0]
+      duration_seconds = source_frames / float(model.cfg.fps)
+      result.activation_info = {
+        'fps': int(model.cfg.fps),
+        'source_fps': int(model.cfg.fps),
+        'num_frames': int(source_frames),
+        'duration_seconds': float(duration_seconds),
+        'time_unit': 'second',
+        'frame_time_formula': 'time[j] = j / fps',
+        'activation_kind': 'raw_model_activation',
+        'methods': {
+          'beat': 'sigmoid',
+          'downbeat': 'sigmoid',
+          'segment': 'sigmoid',
+          'label': 'softmax',
+        },
+        'label_names': list(HARMONIX_LABELS),
+      }
+    else:
+      result.activations, result.activation_info = resample_activations_task_aware(
+        raw_activations=raw_activations,
+        beats=result.beats,
+        downbeats=result.downbeats,
+        segments=result.segments,
+        source_fps=model.cfg.fps,
+        target_fps=activation_fps,
+        sigma_seconds=event_sigma_seconds,
+      )
 
   if include_embeddings:
     result.embeddings = logits.embeddings[0].cpu().numpy()
@@ -92,6 +126,19 @@ def rmdir_if_empty(path: Path):
     pass
 
 
+def get_activation_output_path(
+  json_output_path: Path,
+  activation_info: Mapping[str, object],
+) -> Path:
+  fps = int(activation_info.get('fps', 100))
+  kind = activation_info.get('activation_kind', 'raw_model_activation')
+
+  if fps == 100 and kind == 'raw_model_activation':
+    return json_output_path.with_suffix('.activ.npz')
+
+  return json_output_path.with_suffix(f'.activ.{fps}fps.npz')
+
+
 def save_results(
   results: Union[AnalysisResult, List[AnalysisResult]],
   out_dir: PathLike,
@@ -103,17 +150,27 @@ def save_results(
   out_dir.mkdir(parents=True, exist_ok=True)
   for result in results:
     out_path = out_dir / result.path.with_suffix('.json').name
-    result = asdict(result)
-    result['path'] = str(result['path'])
+    result_dict = asdict(result)
+    result_dict['path'] = str(result_dict['path'])
 
-    activations = result.pop('activations')
+    activations = result_dict.pop('activations')
+    activation_info = result_dict.get('activation_info')
     if activations is not None:
-      np.savez(str(out_path.with_suffix('.activ.npz')), **activations)
+      if activation_info is None:
+        raise RuntimeError('Activations exist but activation_info is missing')
 
-    embeddings = result.pop('embeddings')
+      activation_path = get_activation_output_path(out_path, activation_info)
+      np.savez(str(activation_path), **activations)
+      activation_info['file'] = activation_path.name
+      result.activation_info['file'] = activation_path.name
+      result_dict['activation_info'] = activation_info
+    else:
+      result_dict.pop('activation_info', None)
+
+    embeddings = result_dict.pop('embeddings')
     if embeddings is not None:
       np.save(str(out_path.with_suffix('.embed.npy')), embeddings)
 
-    json_str = json.dumps(result, indent=2)
+    json_str = json.dumps(result_dict, indent=2)
     json_str = compact_json_number_array(json_str)
     out_path.with_suffix('.json').write_text(json_str)

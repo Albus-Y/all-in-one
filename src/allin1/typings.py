@@ -4,7 +4,7 @@ import json
 
 from os import PathLike
 from pathlib import Path
-from typing import List, Dict, Optional, Union
+from typing import Any, List, Dict, Optional, Union
 from dataclasses import dataclass
 from numpy.typing import NDArray
 
@@ -36,6 +36,7 @@ class AnalysisResult:
   beat_positions: List[int]
   segments: List[Segment]
   activations: Optional[Dict[str, NDArray]] = None
+  activation_info: Optional[Dict[str, Any]] = None
   embeddings: Optional[NDArray] = None
 
   @staticmethod
@@ -50,6 +51,8 @@ class AnalysisResult:
     with open(path, 'r') as f:
       data = json.load(f)
 
+    activation_info = data.get('activation_info')
+
     result = AnalysisResult(
       path=mkpath(data['path']),
       bpm=data['bpm'],
@@ -57,13 +60,19 @@ class AnalysisResult:
       downbeats=data['downbeats'],
       beat_positions=data['beat_positions'],
       segments=[Segment(**seg) for seg in data['segments']],
+      activation_info=activation_info,
     )
 
     if load_activations:
-      activ_path = path.with_suffix('.activ.npz')
+      if activation_info is not None and activation_info.get('file'):
+        activ_path = path.parent / activation_info['file']
+      else:
+        # Backward compatibility with results produced before activation metadata.
+        activ_path = path.with_suffix('.activ.npz')
+
       if activ_path.is_file():
-        activs = np.load(activ_path)
-        result.activations = {key: activs[key] for key in activs.files}
+        with np.load(activ_path) as activs:
+          result.activations = {key: activs[key] for key in activs.files}
 
     if load_embeddings:
       embed_path = path.with_suffix('.embed.npy')
